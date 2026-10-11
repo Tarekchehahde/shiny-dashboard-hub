@@ -1,15 +1,16 @@
 name: mastr-nightly-etl
 
 # Download the MaStR XML dump, parse to Parquet, build DuckDB, publish a
-# dated GitHub Release. Runs unattended every night at 03:23 UTC (05:23 CEST;
-# BNetzA's export file is usually ready ~01:30 UTC), with a 09:41 UTC backup
+# dated GitHub Release. Runs unattended every night at 04:23 UTC (05:23 CET /
+# 06:23 CEST, after BNetzA's 05:00 refresh), with a 09:41 UTC backup
 # run that the `check` job skips when today's release already exists.
 
 on:
   schedule:
-    # 03:23 UTC = 05:23 Berlin (CEST); BNetzA file ready ~03:30 Berlin.
+    # 04:23 UTC = 05:23 Berlin in winter (CET), 06:23 in summer (CEST); always
+    # after BNetzA's documented 05:00 Berlin refresh of the export file.
     # Off the top of the hour to dodge GitHub's scheduled-run backlog.
-    - cron: "23 3 * * *"
+    - cron: "23 4 * * *"
     # Backup run (11:41 Berlin CEST); skipped by `check` if today's release exists.
     - cron: "41 9 * * *"
   workflow_dispatch:
@@ -30,7 +31,7 @@ concurrency:
 jobs:
   check:
     # Scheduled runs only: skip the ETL when today's data-YYYY-MM-DD release
-    # already exists (e.g. the 09:41 UTC backup after a good 03:23 UTC run).
+    # already exists (e.g. the 09:41 UTC backup after a good 04:23 UTC run).
     # Manual workflow_dispatch runs always proceed.
     runs-on: ubuntu-latest
     permissions:
