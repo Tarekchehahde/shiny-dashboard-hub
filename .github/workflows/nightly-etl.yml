@@ -110,12 +110,74 @@ jobs:
           path: data/work/mastr-latest.zip
           key: mastr-zip-${{ steps.meta.outputs.day }}
 
+      # --- Resilience layer: probe URL availability before download ---
+      # For scheduled runs, if the file isn't published yet (404), we skip
+      # gracefully so the backup run can try later (no failure email).
+      # For workflow_dispatch, we proceed regardless (user explicitly triggered).
+      - name: Probe MaStR ZIP availability
+        id: probe
+        if: steps.zipcache.outputs.cache-hit != 'true'
+        run: |
+          set -uo pipefail
+          echo "Probing MaStR ZIP availability with exponential backoff..."
+          # For scheduled runs: 5 attempts over ~5 min gives the file time to appear
+          # For workflow_dispatch: same probe, but we'll proceed anyway on 404
+          #
+          # Exit codes from probe_url:
+          #   0 = available (file ready for download)
+          #   10 = not_published (404 after retries)
+          #   1 = error (other failures)
+          PROBE_EXIT=0
+          python -u - <<'PROBE_SCRIPT' || PROBE_EXIT=$?
+          import sys
+          from mastr_etl.download import probe_url, UrlStatus
+          status, url, error = probe_url(max_attempts=5, initial_wait=10.0)
+          print(f"status={status.value}")
+          print(f"url={url}")
+          if error:
+              print(f"error={error}")
+          if status == UrlStatus.AVAILABLE:
+              sys.exit(0)
+          elif status == UrlStatus.NOT_PUBLISHED:
+              sys.exit(10)
+          else:
+              sys.exit(1)
+          PROBE_SCRIPT
+
+          if [ "$PROBE_EXIT" -eq 0 ]; then
+            echo "skip_not_published=false" >> "$GITHUB_OUTPUT"
+            echo "probe_status=available" >> "$GITHUB_OUTPUT"
+          elif [ "$PROBE_EXIT" -eq 10 ]; then
+            echo "probe_status=not_published" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event_name }}" = "schedule" ]; then
+              echo "::warning::MaStR ZIP not published yet (404) - scheduled run will skip gracefully"
+              echo "skip_not_published=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::MaStR ZIP not published yet (404) - workflow_dispatch will retry during download"
+              echo "skip_not_published=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "probe_status=error" >> "$GITHUB_OUTPUT"
+            echo "skip_not_published=false" >> "$GITHUB_OUTPUT"
+            echo "::error::MaStR probe failed with exit code $PROBE_EXIT"
+            exit 1
+          fi
+
+      - name: Skip gracefully (file not published yet)
+        if: steps.zipcache.outputs.cache-hit != 'true' && steps.probe.outputs.skip_not_published == 'true'
+        run: |
+          echo "### MaStR nightly ETL - Graceful Skip" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "The MaStR Gesamtdatenexport ZIP was not published yet (HTTP 404 after 5 probe attempts)." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "This is expected behavior for the early scheduled run (04:23 UTC) when BNetzA's daily export is delayed." >> "$GITHUB_STEP_SUMMARY"
+          echo "The backup run at 09:41 UTC will try again." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**This is NOT a failure** - no action required." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Resolve MaStR ZIP URL
         id: zipurl
-        if: steps.zipcache.outputs.cache-hit != 'true'
-        # Reuse the scraper from mastr_etl.download so URL discovery logic
-        # stays in one place. Logs (info/warn) go to stderr; only the URL is
-        # captured by `$()`.
+        if: steps.zipcache.outputs.cache-hit != 'true' && steps.probe.outputs.skip_not_published != 'true'
         run: |
           set -euo pipefail
           URL=$(python -u -c "from mastr_etl.download import _resolve_url; print(_resolve_url(None))")
@@ -123,23 +185,28 @@ jobs:
           echo "url=$URL" >> "$GITHUB_OUTPUT"
 
       - name: Download MaStR ZIP (aria2c, 16 parallel streams)
-        if: steps.zipcache.outputs.cache-hit != 'true'
+        if: steps.zipcache.outputs.cache-hit != 'true' && steps.probe.outputs.skip_not_published != 'true'
         # aria2c sidesteps BNetzA's per-connection ~370 KB/s throttle by opening
         # 16 simultaneous range requests against the same URL. Typical speedup
         # for the Gesamtdatenexport: 5-10x. Summary line every 15 s shows real
         # speed/ETA in the GH Actions log.
+        #
         # Resilience (2026-09-28 failure: last segment died on a stale reused
         # keep-alive socket, 5 tries burnt in ~24 s): no keep-alive, 30 tries,
-        # 3 resuming attempts 60 s apart, then the single-stream Python
-        # downloader (mastr_etl.download) as a last resort.
+        # 5 resuming attempts 90 s apart (up from 3x60s), then the single-stream
+        # Python downloader (mastr_etl.download) as a last resort.
+        #
+        # Hardened 2026-12-18: increased outer retries from 3 to 5, increased
+        # wait from 60s to 90s, to handle dropped connections better.
         timeout-minutes: 180
         run: |
           set -euo pipefail
           mkdir -p data/work
           URL="${{ steps.zipurl.outputs.url }}"
           ok=0
-          for attempt in 1 2 3; do
-            echo "aria2c attempt $attempt/3"
+          # 5 outer attempts with 90s delay between them handles transient issues
+          for attempt in 1 2 3 4 5; do
+            echo "aria2c attempt $attempt/5"
             if aria2c \
                 --max-connection-per-server=16 \
                 --split=16 \
@@ -162,13 +229,13 @@ jobs:
               ok=1
               break
             fi
-            if [ "$attempt" -lt 3 ]; then
-              echo "aria2c attempt $attempt failed; resuming in 60 s"
-              sleep 60
+            if [ "$attempt" -lt 5 ]; then
+              echo "aria2c attempt $attempt failed; resuming in 90 s"
+              sleep 90
             fi
           done
           if [ "$ok" -ne 1 ]; then
-            echo "aria2c failed 3x; falling back to single-stream Python downloader"
+            echo "aria2c failed 5x; falling back to single-stream Python downloader"
             rm -f data/work/mastr-latest.zip data/work/mastr-latest.zip.aria2
             python -u -m mastr_etl.download --out data/work --url "$URL" --filename mastr-latest.zip
           fi
@@ -178,7 +245,7 @@ jobs:
           cat data/work/mastr-latest.zip.sha256
 
       - name: Verify cached ZIP is intact
-        if: steps.zipcache.outputs.cache-hit == 'true'
+        if: steps.zipcache.outputs.cache-hit == 'true' && steps.probe.outputs.skip_not_published != 'true'
         run: |
           set -euo pipefail
           ls -lh data/work/
@@ -197,6 +264,7 @@ jobs:
       # sha256 sidecar for both fresh-download and cache-hit branches.
       - name: Compute ZIP sha256 for cache key
         id: zhash
+        if: steps.probe.outputs.skip_not_published != 'true'
         run: |
           set -euo pipefail
           HASH=$(awk '{print $1}' data/work/mastr-latest.zip.sha256)
@@ -205,17 +273,18 @@ jobs:
 
       - name: Restore Parquet cache
         id: pqcache
+        if: steps.probe.outputs.skip_not_published != 'true'
         uses: actions/cache@v4
         with:
           path: data/parquet
           key: mastr-parquet-${{ steps.zhash.outputs.sha256 }}
 
       - name: Parse XML -> Parquet
-        if: steps.pqcache.outputs.cache-hit != 'true'
+        if: steps.probe.outputs.skip_not_published != 'true' && steps.pqcache.outputs.cache-hit != 'true'
         run: python -u -m mastr_etl.parse --in data/work --out data/parquet
 
       - name: Verify cached Parquet set is intact
-        if: steps.pqcache.outputs.cache-hit == 'true'
+        if: steps.probe.outputs.skip_not_published != 'true' && steps.pqcache.outputs.cache-hit == 'true'
         # If the cache claims to be intact but the directory is empty (rare,
         # but possible after a partial cache write), fail this step explicitly
         # so the next run re-parses from scratch instead of feeding empty
@@ -231,15 +300,18 @@ jobs:
           du -sh data/parquet
 
       - name: Free ZIP before DuckDB build
+        if: steps.probe.outputs.skip_not_published != 'true'
         run: rm -f data/work/*.zip
 
       - name: Build DuckDB
+        if: steps.probe.outputs.skip_not_published != 'true'
         # Fault-tolerant by design: a missing/corrupt parquet logs a warning
         # but does not abort. The CHECKPOINT at the end ensures the file is
         # written even if some entities are absent.
         run: python -u -m mastr_etl.build_duckdb --parquet data/parquet --out data/mastr.duckdb
 
       - name: Inspect DuckDB output
+        if: steps.probe.outputs.skip_not_published != 'true'
         # Visibility-only step. Belt-and-suspenders: continue-on-error guarantees
         # a typo in the diagnostic SQL can NEVER kill the pipeline (a previous
         # version of this step did exactly that). DuckDB's SHOW TABLES already
@@ -261,16 +333,18 @@ jobs:
           "
 
       - name: Build aggregates
+        if: steps.probe.outputs.skip_not_published != 'true'
         # Fail-soft: per-aggregate try/except inside aggregates.py.
         run: python -u -m mastr_etl.aggregates --duckdb data/mastr.duckdb --out data/parquet/aggregates
 
       - name: Schema-drift check
         id: drift
+        if: steps.probe.outputs.skip_not_published != 'true'
         continue-on-error: true
         run: python -m mastr_etl.schema_diff --parquet data/parquet --snapshot WORK/etl/schema_snapshot.json
 
       - name: Open issue if schema changed
-        if: steps.drift.outcome == 'failure'
+        if: steps.probe.outputs.skip_not_published != 'true' && steps.drift.outcome == 'failure'
         uses: peter-evans/create-issue-from-file@v5
         with:
           title: "MaStR schema drift detected (${{ steps.meta.outputs.tag }})"
@@ -278,6 +352,7 @@ jobs:
           labels: schema-drift, needs-triage
 
       - name: Publish GitHub Release
+        if: steps.probe.outputs.skip_not_published != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         # Best-effort upload: individual asset failures are logged + the
@@ -291,6 +366,7 @@ jobs:
             --duckdb data/mastr.duckdb
 
       - name: Verify release exists
+        if: steps.probe.outputs.skip_not_published != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -300,6 +376,7 @@ jobs:
             --jq '"release " + .tagName + " has " + (.assets|length|tostring) + " assets"' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Keep only the last 14 releases
+        if: steps.probe.outputs.skip_not_published != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -320,6 +397,15 @@ jobs:
         if: always()
         run: |
           echo "### MaStR nightly ETL" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Tag: \`${{ steps.meta.outputs.tag }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Drift: \`${{ steps.drift.outcome }}\`" >> "$GITHUB_STEP_SUMMARY"
-          du -sh data/parquet data/mastr.duckdb 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Tag**: \`${{ steps.meta.outputs.tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Event**: \`${{ github.event_name }}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.probe.outputs.skip_not_published }}" = "true" ]; then
+            echo "- **Status**: Graceful skip (file not published yet)" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> **Note**: The MaStR ZIP was not available (HTTP 404). This scheduled run skipped gracefully so the backup run at 09:41 UTC can try again. This is expected behavior and not a failure." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- **Drift**: \`${{ steps.drift.outcome }}\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            du -sh data/parquet data/mastr.duckdb 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+          fi
