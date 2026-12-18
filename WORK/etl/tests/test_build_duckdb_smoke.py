@@ -32,7 +32,6 @@ from mastr_etl.build_duckdb import (
     _create_table,
 )
 
-
 # A "rich" schema, modelled on what BNetzA ships for solar/wind/biomasse.
 RICH_COLS = [
     "EinheitMastrNummer", "Bruttoleistung", "Nettonennleistung",

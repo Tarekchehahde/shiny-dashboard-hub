@@ -29,6 +29,7 @@ dev = [
 
 [project.scripts]
 mastr-download    = "mastr_etl.download:main"
+mastr-probe       = "mastr_etl.download:probe_main"
 mastr-parse       = "mastr_etl.parse:main"
 mastr-build-db    = "mastr_etl.build_duckdb:main"
 mastr-aggregates  = "mastr_etl.aggregates:main"
