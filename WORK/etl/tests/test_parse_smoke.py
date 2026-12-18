@@ -14,7 +14,6 @@ import pyarrow.parquet as pq
 from mastr_etl.config import ENTITIES_BY_KEY
 from mastr_etl.parse import _parse_entity
 
-
 SAMPLE_XML = """<?xml version="1.0" encoding="utf-8"?>
 <EinheitenSolar>
   <EinheitSolar>
