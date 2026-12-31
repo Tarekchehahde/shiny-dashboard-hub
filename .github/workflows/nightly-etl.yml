@@ -66,7 +66,7 @@ jobs:
     env:
       PYTHONUNBUFFERED: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Show runner disk
         run: df -h
@@ -78,7 +78,7 @@ jobs:
                       /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -105,41 +105,73 @@ jobs:
       # of the same day's run, which is cheap insurance for a flaky pipeline.
       - name: Restore MaStR ZIP cache
         id: zipcache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: data/work/mastr-latest.zip
           key: mastr-zip-${{ steps.meta.outputs.day }}
 
-      # --- Resilience layer: probe URL availability before download ---
-      # For scheduled runs, if the file isn't published yet (404), we skip
-      # gracefully so the backup run can try later (no failure email).
-      # For workflow_dispatch, we proceed regardless (user explicitly triggered).
-      - name: Probe MaStR ZIP availability
+      # --- Resilience layer: resolve URL from download page, then probe ---
+      # Since Dec 2026, BNetzA no longer serves Gesamtdatenexport_latest.zip.
+      # We now scrape the download page for the dated export first, then probe it.
+      # For scheduled runs, if today's file isn't published yet (404), we skip
+      # gracefully UNLESS the latest release is stale (>2 days old), in which
+      # case we fail loudly to trigger an alert.
+      - name: Resolve and probe MaStR ZIP URL
         id: probe
         if: steps.zipcache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
-          echo "Probing MaStR ZIP availability with exponential backoff..."
-          # For scheduled runs: 5 attempts over ~5 min gives the file time to appear
-          # For workflow_dispatch: same probe, but we'll proceed anyway on 404
-          #
-          # Exit codes from probe_url:
+          echo "Resolving MaStR ZIP URL from download page and probing..."
+
+          # Exit codes:
           #   0 = available (file ready for download)
-          #   10 = not_published (404 after retries)
+          #   10 = not_published (404 after retries, data fresh)
+          #   11 = not_published_stale (404 and latest release >2 days old)
           #   1 = error (other failures)
           PROBE_EXIT=0
           python -u - <<'PROBE_SCRIPT' || PROBE_EXIT=$?
+          import os
           import sys
-          from mastr_etl.download import probe_url, UrlStatus
-          status, url, error = probe_url(max_attempts=5, initial_wait=10.0)
-          print(f"status={status.value}")
-          print(f"url={url}")
-          if error:
-              print(f"error={error}")
-          if status == UrlStatus.AVAILABLE:
+          from datetime import date, datetime, timezone
+          from mastr_etl.download import resolve_and_probe, UrlStatus, STALE_RELEASE_THRESHOLD_DAYS
+
+          result = resolve_and_probe(max_probe_attempts=5, initial_wait=10.0)
+          print(f"status={result.status.value}")
+          print(f"url={result.url}")
+          if result.error:
+              print(f"error={result.error}")
+          if result.scraped_date:
+              print(f"scraped_date={result.scraped_date.isoformat()}")
+
+          if result.status == UrlStatus.AVAILABLE:
               sys.exit(0)
-          elif status == UrlStatus.NOT_PUBLISHED:
-              sys.exit(10)
+          elif result.status == UrlStatus.NOT_PUBLISHED:
+              # Check if latest release is stale
+              import subprocess
+              try:
+                  out = subprocess.run(
+                      ["gh", "release", "list", "--limit", "1", "--json", "tagName,publishedAt"],
+                      capture_output=True, text=True, check=True,
+                      env={**os.environ, "GH_TOKEN": os.environ.get("GH_TOKEN", "")}
+                  )
+                  import json
+                  releases = json.loads(out.stdout)
+                  if releases:
+                      tag = releases[0]["tagName"]
+                      pub = releases[0]["publishedAt"]
+                      pub_date = datetime.fromisoformat(pub.replace("Z", "+00:00")).date()
+                      age_days = (date.today() - pub_date).days
+                      print(f"latest_release={tag}")
+                      print(f"latest_release_date={pub_date.isoformat()}")
+                      print(f"release_age_days={age_days}")
+                      if age_days > STALE_RELEASE_THRESHOLD_DAYS:
+                          print(f"WARNING: Latest release is {age_days} days old (threshold: {STALE_RELEASE_THRESHOLD_DAYS})")
+                          sys.exit(11)  # stale
+              except Exception as e:
+                  print(f"Could not check release staleness: {e}")
+              sys.exit(10)  # not published, but data is fresh
           else:
               sys.exit(1)
           PROBE_SCRIPT
@@ -156,6 +188,12 @@ jobs:
               echo "::warning::MaStR ZIP not published yet (404) - workflow_dispatch will retry during download"
               echo "skip_not_published=false" >> "$GITHUB_OUTPUT"
             fi
+          elif [ "$PROBE_EXIT" -eq 11 ]; then
+            echo "probe_status=not_published_stale" >> "$GITHUB_OUTPUT"
+            echo "skip_not_published=false" >> "$GITHUB_OUTPUT"
+            echo "::error::MaStR ZIP not available AND latest release is stale (>2 days old)!"
+            echo "::error::This indicates a persistent problem - manual investigation required."
+            exit 1
           else
             echo "probe_status=error" >> "$GITHUB_OUTPUT"
             echo "skip_not_published=false" >> "$GITHUB_OUTPUT"
@@ -175,12 +213,13 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "**This is NOT a failure** - no action required." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Resolve MaStR ZIP URL
+      - name: Extract resolved URL
         id: zipurl
         if: steps.zipcache.outputs.cache-hit != 'true' && steps.probe.outputs.skip_not_published != 'true'
         run: |
           set -euo pipefail
-          URL=$(python -u -c "from mastr_etl.download import _resolve_url; print(_resolve_url(None))")
+          # The probe step already resolved the URL; extract it from the resolve_and_probe output
+          URL=$(python -u -c "from mastr_etl.download import resolve_and_probe; print(resolve_and_probe().url)")
           echo "Resolved MaStR ZIP URL: $URL"
           echo "url=$URL" >> "$GITHUB_OUTPUT"
 
@@ -274,7 +313,7 @@ jobs:
       - name: Restore Parquet cache
         id: pqcache
         if: steps.probe.outputs.skip_not_published != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: data/parquet
           key: mastr-parquet-${{ steps.zhash.outputs.sha256 }}

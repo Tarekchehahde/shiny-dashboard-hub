@@ -5,7 +5,7 @@ Download the MaStR Gesamtdatenexport ZIP from BNetzA.
 * Retried with exponential backoff.
 * SHA-256 written next to the ZIP for downstream verification.
 * Prints a progress bar when run in a TTY; structured log lines in CI.
-* probe_url() for resilient availability checks with explicit status codes.
+* resolve_and_probe() for resilient URL resolution + availability checks.
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import os
 import re
 import sys
 import time
+from dataclasses import dataclass
+from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
 
@@ -30,6 +32,9 @@ log = logging.getLogger("mastr.download")
 
 CHUNK = 1024 * 1024  # 1 MiB
 
+# Maximum age (days) for the latest release before we fail loudly instead of skipping
+STALE_RELEASE_THRESHOLD_DAYS = 2
+
 
 class UrlStatus(Enum):
     """Result of probing a URL for availability."""
@@ -38,42 +43,74 @@ class UrlStatus(Enum):
     ERROR = "error"
 
 
-def probe_url(
-    url: str | None = None,
-    max_attempts: int = 5,
-    initial_wait: float = 10.0,
-    max_wait: float = 120.0,
-) -> tuple[UrlStatus, str, str | None]:
+@dataclass
+class ResolveResult:
+    """Result of resolving and probing a MaStR ZIP URL."""
+    status: UrlStatus
+    url: str
+    error: str | None = None
+    scraped_date: date | None = None  # Date extracted from scraped URL, if any
+
+
+def _extract_date_from_url(url: str) -> date | None:
+    """Extract the date from a MaStR ZIP URL like Gesamtdatenexport_20261231_26.2.zip."""
+    match = re.search(r"Gesamtdatenexport_(\d{8})_", url)
+    if match:
+        try:
+            return datetime.strptime(match.group(1), "%Y%m%d").date()
+        except ValueError:
+            return None
+    return None
+
+
+def _scrape_zip_url() -> str | None:
     """
-    Probe the MaStR ZIP URL for availability with exponential backoff.
+    Scrape the Datendownload page for the daily export ZIP link.
 
-    Returns a tuple of (status, resolved_url_or_message, error_detail).
-
-    Status values:
-    - AVAILABLE: file exists and can be downloaded
-    - NOT_PUBLISHED: 404 after all retries (file not published yet)
-    - ERROR: other errors (connection issues, server errors, etc.)
-
-    For scheduled runs, NOT_PUBLISHED should trigger a graceful skip (exit 0)
-    so the backup run can try later. ERROR should still fail loudly.
+    Returns the URL if found, None if no suitable link is found.
+    The page has been structurally stable since 2021; the first ZIP link in the
+    'Gesamtdatenauszug vom Vortag' section is always the nightly export.
     """
-    resolved = url
-    if not resolved:
-        env = os.environ.get("MASTR_DOWNLOAD_URL")
-        if env:
-            resolved = env
-        else:
-            resolved = DEFAULT_ZIP_URL
+    try:
+        r = requests.get(MASTR_DOWNLOAD_PAGE, timeout=60)
+        r.raise_for_status()
+    except requests.RequestException as exc:
+        log.warning("Failed to fetch download page: %s", exc)
+        return None
 
+    # Look for Gesamtdatenexport links (daily exports)
+    matches = re.findall(r'href="([^"]*Gesamtdatenexport_\d{8}[^"]*\.zip)"', r.text)
+    if not matches:
+        log.warning("No dated Gesamtdatenexport link found on download page")
+        return None
+
+    url = matches[0]
+    if url.startswith("/"):
+        url = "https://www.marktstammdatenregister.de" + url
+    log.info("Scraped dated ZIP URL: %s", url)
+    return url
+
+
+def _probe_single_url(
+    url: str,
+    max_attempts: int = 3,
+    initial_wait: float = 5.0,
+    max_wait: float = 60.0,
+) -> tuple[UrlStatus, str | None]:
+    """
+    Probe a single URL for availability with exponential backoff.
+
+    Returns (status, error_detail).
+    """
     last_error = None
     last_status_code = None
     wait = initial_wait
 
     for attempt in range(1, max_attempts + 1):
         try:
-            log.info("probe attempt %d/%d: HEAD %s", attempt, max_attempts, resolved)
+            log.info("probe attempt %d/%d: HEAD %s", attempt, max_attempts, url)
             head = requests.head(
-                resolved,
+                url,
                 allow_redirects=True,
                 timeout=30,
                 headers={"Connection": "close"},
@@ -82,23 +119,17 @@ def probe_url(
 
             if head.status_code < 400:
                 log.info("probe: URL is available (HTTP %d)", head.status_code)
-                return UrlStatus.AVAILABLE, resolved, None
+                return UrlStatus.AVAILABLE, None
 
             if head.status_code == 404:
-                log.warning(
-                    "probe attempt %d: HTTP 404 (file not published yet?)",
-                    attempt,
-                )
+                log.warning("probe attempt %d: HTTP 404", attempt)
                 if attempt < max_attempts:
                     log.info("waiting %.0fs before retry...", wait)
                     time.sleep(wait)
                     wait = min(wait * 2, max_wait)
                 continue
 
-            log.warning(
-                "probe attempt %d: unexpected HTTP %d",
-                attempt, head.status_code,
-            )
+            log.warning("probe attempt %d: unexpected HTTP %d", attempt, head.status_code)
             last_error = f"HTTP {head.status_code}"
 
         except requests.exceptions.ConnectionError as exc:
@@ -124,50 +155,82 @@ def probe_url(
             last_error = f"RequestException: {exc}"
 
     if last_status_code == 404:
-        log.warning(
-            "probe: 404 after %d attempts - file not published yet",
-            max_attempts,
-        )
-        return UrlStatus.NOT_PUBLISHED, resolved, "HTTP 404 after all retries"
+        return UrlStatus.NOT_PUBLISHED, "HTTP 404 after all retries"
 
-    log.error("probe: failed after %d attempts: %s", max_attempts, last_error)
-    return UrlStatus.ERROR, resolved, last_error
+    return UrlStatus.ERROR, last_error
+
+
+def resolve_and_probe(
+    explicit_url: str | None = None,
+    max_probe_attempts: int = 5,
+    initial_wait: float = 10.0,
+) -> ResolveResult:
+    """
+    Resolve the MaStR ZIP URL and probe for availability.
+
+    Resolution order (since Dec 2026, BNetzA no longer serves _latest.zip):
+    1. Explicit URL (CLI arg or MASTR_DOWNLOAD_URL env var)
+    2. Scrape the download page for today's dated export
+    3. Fall back to DEFAULT_ZIP_URL (_latest.zip) only if scrape fails
+
+    Returns a ResolveResult with status, resolved URL, and optional scraped date.
+    """
+    # 1. Check for explicit override
+    if explicit_url:
+        log.info("Using explicit URL: %s", explicit_url)
+        status, error = _probe_single_url(explicit_url, max_probe_attempts, initial_wait)
+        return ResolveResult(status=status, url=explicit_url, error=error)
+
+    env_url = os.environ.get("MASTR_DOWNLOAD_URL")
+    if env_url:
+        log.info("Using MASTR_DOWNLOAD_URL env var: %s", env_url)
+        status, error = _probe_single_url(env_url, max_probe_attempts, initial_wait)
+        return ResolveResult(status=status, url=env_url, error=error)
+
+    # 2. Scrape the download page for today's dated export (primary method)
+    log.info("Scraping download page for dated export...")
+    scraped_url = _scrape_zip_url()
+    if scraped_url:
+        scraped_date = _extract_date_from_url(scraped_url)
+        log.info("Found dated export: %s (date: %s)", scraped_url, scraped_date)
+        status, error = _probe_single_url(scraped_url, max_probe_attempts, initial_wait)
+        return ResolveResult(
+            status=status,
+            url=scraped_url,
+            error=error,
+            scraped_date=scraped_date,
+        )
+
+    # 3. Fall back to _latest.zip only if scraping failed
+    log.warning("Scraping failed; falling back to DEFAULT_ZIP_URL: %s", DEFAULT_ZIP_URL)
+    status, error = _probe_single_url(DEFAULT_ZIP_URL, max_probe_attempts, initial_wait)
+    return ResolveResult(status=status, url=DEFAULT_ZIP_URL, error=error)
+
+
+def probe_url(
+    url: str | None = None,
+    max_attempts: int = 5,
+    initial_wait: float = 10.0,
+    max_wait: float = 120.0,
+) -> tuple[UrlStatus, str, str | None]:
+    """
+    Legacy probe function for backward compatibility.
+
+    DEPRECATED: Use resolve_and_probe() instead, which resolves the URL first.
+    This function now delegates to resolve_and_probe().
+    """
+    result = resolve_and_probe(url, max_attempts, initial_wait)
+    return result.status, result.url, result.error
 
 
 def _resolve_url(explicit: str | None) -> str:
-    """Prefer env var, then CLI arg, then default. Scrape as last resort."""
-    if explicit:
-        return explicit
-    env = os.environ.get("MASTR_DOWNLOAD_URL")
-    if env:
-        return env
-    status, url, _err = probe_url(DEFAULT_ZIP_URL, max_attempts=3, initial_wait=5.0)
-    if status == UrlStatus.AVAILABLE:
-        return url
-    if status == UrlStatus.NOT_PUBLISHED:
-        log.warning("Default URL returned 404; trying page scrape")
-    else:
-        log.warning("Default URL probe failed; trying page scrape")
-    return _scrape_zip_url()
-
-
-def _scrape_zip_url() -> str:
-    """
-    Fallback: fetch the Datendownload page and pick the latest ZIP link.
-
-    The page has been structurally stable since 2021; the first ZIP link in the
-    'Gesamtdatenauszug vom Vortag' section is always the nightly export.
-    """
-    r = requests.get(MASTR_DOWNLOAD_PAGE, timeout=60)
-    r.raise_for_status()
-    matches = re.findall(r'href="([^"]+\.zip)"', r.text)
-    if not matches:
-        raise RuntimeError("No .zip link found on MaStR Datendownload page")
-    url = matches[0]
-    if url.startswith("/"):
-        url = "https://www.marktstammdatenregister.de" + url
-    log.info("Resolved ZIP URL via scrape: %s", url)
-    return url
+    """Resolve the MaStR ZIP URL. Raises if resolution fails."""
+    result = resolve_and_probe(explicit)
+    if result.status == UrlStatus.AVAILABLE:
+        return result.url
+    if result.status == UrlStatus.NOT_PUBLISHED:
+        raise RuntimeError(f"MaStR ZIP not available (404): {result.url}")
+    raise RuntimeError(f"Failed to resolve MaStR ZIP URL: {result.error}")
 
 
 # Per-chunk read timeout. With CHUNK = 1 MiB even a 50 KB/s stall would still
